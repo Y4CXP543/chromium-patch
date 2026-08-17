@@ -1,0 +1,703 @@
+diff --git a/content/shell/BUILD.gn b/content/shell/BUILD.gn
+index bca3c57f38165..9a0b1f0731378 100644
+--- a/content/shell/BUILD.gn
++++ b/content/shell/BUILD.gn
+@@ -519,17 +519,28 @@ if (enable_extensions) {
+     sources = [
+       "browser/extensions/user_script_listener.h",
+       "browser/extensions/user_script_listener.cc",
++      "browser/shell_cookies_api.cc",
++      "browser/shell_cookies_api.h",
++      "browser/shell_cookies_browser_api_provider.cc",
++      "browser/shell_cookies_browser_api_provider.h",
+       "browser/shell_extension_system.cc",
+       "browser/shell_extension_system.h",
+       "browser/shell_extension_system_factory.cc",
+       "browser/shell_extension_system_factory.h",
+       "browser/shell_extensions_browser_client.cc",
+       "browser/shell_extensions_browser_client.h",
++      "browser/shell_extensions_api_client.cc",
++      "browser/shell_extensions_api_client.h",
+       "browser/shell_extensions_init.cc",
+       "browser/shell_extension_web_contents_observer.cc",
+       "browser/shell_extension_web_contents_observer.h",
++      "browser/shell_messaging_delegate.cc",
++      "browser/shell_messaging_delegate.h",
+       "browser/shell_runtime_api_delegate.cc",
+       "browser/shell_runtime_api_delegate.h",
++      "common/shell_cookies_api_provider.cc",
++      "common/shell_cookies_api_provider.h",
++      "common/shell_cookies_schema.h",
+       "common/shell_extensions.h",
+       "common/shell_extensions_client.cc",
+       "common/shell_extensions_client.h",
+@@ -537,6 +548,8 @@ if (enable_extensions) {
+       "renderer/shell_extensions_renderer_client.h",
+     ]
+     deps = [
++      "//components/custom_handlers",
++      "//components/custom_handlers:test_support",
+       "//components/pref_registry",
+       "//components/update_client",
+       "//components/user_prefs",
+@@ -547,6 +560,9 @@ if (enable_extensions) {
+       "//extensions/common",
+       "//extensions/common:core_api_provider",
+       "//extensions/renderer",
++      "//mojo/public/cpp/bindings",
++      "//net",
++      "//services/network/public/mojom",
+     ]
+   }
+ }
+diff --git a/content/shell/browser/shell_content_browser_client.cc b/content/shell/browser/shell_content_browser_client.cc
+index 3d8ee95c055c1..0daa89371ea81 100644
+--- a/content/shell/browser/shell_content_browser_client.cc
++++ b/content/shell/browser/shell_content_browser_client.cc
+@@ -23,10 +23,12 @@
+ #include "base/logging.h"
+ #include "base/no_destructor.h"
+ #include "base/path_service.h"
++#include "base/strings/strcat.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_split.h"
+ #include "base/strings/stringprintf.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "base/version_info/version_info.h"
+ #include "base/threading/sequence_local_storage_slot.h"
+ #include "build/build_config.h"
+ #include "cc/base/switches.h"
+@@ -660,6 +662,14 @@ void ShellContentBrowserClient::RegisterBrowserInterfaceBindersForFrame(
+       }));
+ }
+ 
++void ShellContentBrowserClient::
++    RegisterAssociatedInterfaceBindersForRenderFrameHost(
++        RenderFrameHost& render_frame_host,
++        blink::AssociatedInterfaceRegistry& associated_registry) {
++  RegisterShellExtensionsAssociatedBinders(render_frame_host,
++                                           associated_registry);
++}
++
+ void ShellContentBrowserClient::OpenURL(
+     SiteInstance* site_instance,
+     const OpenURLParams& params,
+@@ -678,6 +688,23 @@ void ShellContentBrowserClient::CreateThrottlesForNavigation(
+   }
+ }
+ 
++void ShellContentBrowserClient::RegisterNonNetworkSubresourceURLLoaderFactories(
++    int render_process_id,
++    int render_frame_id,
++    const std::optional<url::Origin>& request_initiator_origin,
++    NonNetworkURLLoaderFactoryMap* factories) {
++  CreateShellExtensionsUrlLoaderFactories(render_process_id, render_frame_id,
++                                          request_initiator_origin, factories);
++}
++
++void ShellContentBrowserClient::
++    RegisterNonNetworkServiceWorkerUpdateURLLoaderFactories(
++        BrowserContext* browser_context,
++        NonNetworkURLLoaderFactoryMap* factories) {
++  CreateShellExtensionsServiceWorkerUpdateUrlLoaderFactories(browser_context,
++                                                             factories);
++}
++
+ std::unique_ptr<LoginDelegate> ShellContentBrowserClient::CreateLoginDelegate(
+     const net::AuthChallengeInfo& auth_info,
+     WebContents* web_contents,
+@@ -733,8 +760,7 @@ std::string ShellContentBrowserClient::GetUserAgent() {
+     return custom_ua.value();
+   }
+ 
+-  std::string product =
+-      base::StringPrintf("Chrome/%s.0.0.0", CONTENT_SHELL_MAJOR_VERSION);
++  std::string product = base::StrCat({"Chrome/", version_info::GetVersionNumber()});
+ #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
+   if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+           embedder_support::kUseMobileUserAgent)) {
+@@ -894,6 +920,7 @@ bool ShellContentBrowserClient::HasErrorPage(int http_status_code) {
+ 
+ void ShellContentBrowserClient::OnWebContentsCreated(
+     WebContents* web_contents) {
++  CreateShellExtensionsWebContentsObserver(web_contents);
+   PerformanceManagerRegistry::GetInstance()->MaybeCreatePageNodeForWebContents(
+       web_contents);
+ }
+diff --git a/content/shell/browser/shell_content_browser_client.h b/content/shell/browser/shell_content_browser_client.h
+index 225499fd62ac3..997a8f469ec47 100644
+--- a/content/shell/browser/shell_content_browser_client.h
++++ b/content/shell/browser/shell_content_browser_client.h
+@@ -108,11 +108,22 @@ class ShellContentBrowserClient : public ContentBrowserClient {
+   void RegisterBrowserInterfaceBindersForFrame(
+       RenderFrameHost* render_frame_host,
+       mojo::BinderMapWithContext<RenderFrameHost*>* map) override;
++  void RegisterAssociatedInterfaceBindersForRenderFrameHost(
++      RenderFrameHost& render_frame_host,
++      blink::AssociatedInterfaceRegistry& associated_registry) override;
+   void OpenURL(SiteInstance* site_instance,
+                const OpenURLParams& params,
+                base::OnceCallback<void(WebContents*)> callback) override;
+   void CreateThrottlesForNavigation(
+       NavigationThrottleRegistry& registry) override;
++  void RegisterNonNetworkSubresourceURLLoaderFactories(
++      int render_process_id,
++      int render_frame_id,
++      const std::optional<url::Origin>& request_initiator_origin,
++      NonNetworkURLLoaderFactoryMap* factories) override;
++  void RegisterNonNetworkServiceWorkerUpdateURLLoaderFactories(
++      BrowserContext* browser_context,
++      NonNetworkURLLoaderFactoryMap* factories) override;
+   std::unique_ptr<LoginDelegate> CreateLoginDelegate(
+       const net::AuthChallengeInfo& auth_info,
+       content::WebContents* web_contents,
+diff --git a/content/shell/browser/shell_extension_web_contents_observer.cc b/content/shell/browser/shell_extension_web_contents_observer.cc
+index 14576d36be235..a03f3d398d891 100644
+--- a/content/shell/browser/shell_extension_web_contents_observer.cc
++++ b/content/shell/browser/shell_extension_web_contents_observer.cc
+@@ -17,6 +17,9 @@ void ShellExtensionWebContentsObserver::CreateForWebContents(
+     content::WebContents* web_contents) {
+   content::WebContentsUserData<
+       ShellExtensionWebContentsObserver>::CreateForWebContents(web_contents);
++
++  // Initialize this instance if necessary.
++  FromWebContents(web_contents)->Initialize();
+ }
+ 
+ WEB_CONTENTS_USER_DATA_KEY_IMPL(ShellExtensionWebContentsObserver);
+diff --git a/content/shell/browser/shell_extensions_browser_client.cc b/content/shell/browser/shell_extensions_browser_client.cc
+index 7822ddbb38e91..6d6b86b92fa9f 100644
+--- a/content/shell/browser/shell_extensions_browser_client.cc
++++ b/content/shell/browser/shell_extensions_browser_client.cc
+@@ -2,10 +2,13 @@
+ 
+ #include "base/command_line.h"
+ #include "base/values.h"
++#include "components/custom_handlers/simple_protocol_handler_registry_factory.h"
+ #include "content/public/browser/browser_context.h"
++#include "content/shell/browser/shell_cookies_browser_api_provider.h"
+ #include "content/shell/browser/shell_extension_web_contents_observer.h"
+ #include "extensions/browser/extension_host_delegate.h"
+ #include "extensions/browser/extension_management_client.h"
++#include "extensions/browser/api/core_extensions_browser_api_provider.h"
+ #include "extensions/browser/extensions_browser_client.h"
+ #include "extensions/browser/kiosk/kiosk_delegate.h"
+ #include "extensions/browser/safe_browsing_delegate.h"
+@@ -106,7 +109,10 @@ ShellExtensionsBrowserClient::ShellExtensionsBrowserClient()
+       safe_browsing_delegate_(std::make_unique<SafeBrowsingDelegate>()),
+       extension_management_client_(
+           std::make_unique<ShellExtensionManagementClient>()),
+-      kiosk_delegate_(std::make_unique<ShellKioskDelegate>()) {}
++      kiosk_delegate_(std::make_unique<ShellKioskDelegate>()) {
++  AddAPIProvider(std::make_unique<CoreExtensionsBrowserAPIProvider>());
++  AddAPIProvider(std::make_unique<ShellCookiesBrowserAPIProvider>());
++}
+ 
+ ShellExtensionsBrowserClient::~ShellExtensionsBrowserClient() = default;
+ 
+@@ -296,6 +302,13 @@ ShellExtensionsBrowserClient::CreateRuntimeAPIDelegate(
+   return std::make_unique<ShellRuntimeAPIDelegate>();
+ }
+ 
++custom_handlers::ProtocolHandlerRegistry*
++ShellExtensionsBrowserClient::GetProtocolHandlerRegistry(
++    content::BrowserContext* context) {
++  return custom_handlers::SimpleProtocolHandlerRegistryFactory::
++      GetForBrowserContext(context, /*create=*/true);
++}
++
+ const ComponentExtensionResourceManager*
+ ShellExtensionsBrowserClient::GetComponentExtensionResourceManager() {
+   return nullptr;
+diff --git a/content/shell/browser/shell_extensions_browser_client.h b/content/shell/browser/shell_extensions_browser_client.h
+index b39830e0efa79..29b6be5054ad0 100644
+--- a/content/shell/browser/shell_extensions_browser_client.h
++++ b/content/shell/browser/shell_extensions_browser_client.h
+@@ -114,6 +114,8 @@ class ShellExtensionsBrowserClient : public ExtensionsBrowserClient {
+       const Extension* extension) const override;
+   std::unique_ptr<RuntimeAPIDelegate> CreateRuntimeAPIDelegate(
+       content::BrowserContext* context) const override;
++  custom_handlers::ProtocolHandlerRegistry* GetProtocolHandlerRegistry(
++      content::BrowserContext* context) override;
+   const ComponentExtensionResourceManager*
+   GetComponentExtensionResourceManager() override;
+   void BroadcastEventToRenderers(
+diff --git a/content/shell/browser/shell_extensions_init.cc b/content/shell/browser/shell_extensions_init.cc
+index 36bd70a422015..12f885622aab6 100644
+--- a/content/shell/browser/shell_extensions_init.cc
++++ b/content/shell/browser/shell_extensions_init.cc
+@@ -2,14 +2,25 @@
+ 
+ #include "base/functional/bind.h"
+ #include "base/logging.h"
++#include "base/no_destructor.h"
+ #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/navigation_handle.h"
+ #include "content/public/browser/navigation_throttle_registry.h"
++#include "content/public/browser/render_process_host.h"
++#include "content/public/browser/web_contents.h"
+ #include "content/shell/browser/shell_extension_system_factory.h"
+ #include "content/shell/browser/extensions/user_script_listener.h"
+ #include "content/shell/browser/shell_extensions_browser_client.h"
++#include "content/shell/browser/shell_extensions_api_client.h"
+ #include "content/shell/common/shell_extensions_client.h"
++#include "extensions/browser/extension_protocols.h"
+ #include "extensions/browser/extension_system.h"
++#include "extensions/browser/extension_web_contents_observer.h"
++#include "extensions/browser/api/extensions_api_client.h"
++#include "extensions/browser/browser_context_keyed_service_factories.h"
++#include "extensions/common/constants.h"
++#include "extensions/common/mojom/frame.mojom.h"
++#include "third_party/blink/public/common/associated_interfaces/associated_interface_registry.h"
+ 
+ namespace {
+ 
+@@ -23,6 +34,15 @@ void InitBrowserContext() {
+   extensions::ExtensionsBrowserClient::Set(browser_client);
+   browser_client->set_extension_system_factory(
+       extensions::ShellExtensionSystemFactory::GetInstance());
++  // Provide a ShellExtensionsAPIClient. Some API keyed services (e.g.
++  // PermissionHelper for webRequest) CHECK that an instance exists, and
++  // runtime messaging needs a MessagingDelegate.
++  static base::NoDestructor<extensions::ShellExtensionsAPIClient>
++      extensions_api_client;
++  // Ensure all BrowserContextKeyedAPIFactory services (e.g. MessageService,
++  // which handles runtime messaging) are registered before any profile is
++  // created.
++  extensions::EnsureBrowserContextKeyedServiceFactoriesBuilt();
+ }
+ 
+ void InitForRegularProfile(content::BrowserContext* context) {
+@@ -49,6 +69,50 @@ void CreateNavigationThrottles(
+   }
+ }
+ 
++void CreateUrlLoaderFactories(
++    int render_process_id,
++    int render_frame_id,
++    const std::optional<url::Origin>& request_initiator_origin,
++    content::ContentBrowserClient::NonNetworkURLLoaderFactoryMap* factories) {
++  content::RenderProcessHost* process_host =
++      content::RenderProcessHost::FromID(render_process_id);
++  if (!process_host)
++    return;
++  factories->emplace(extensions::kExtensionScheme,
++                     extensions::CreateExtensionURLLoaderFactory(
++                         content::ChildProcessId::FromUnsafeValue(render_process_id),
++                         render_frame_id));
++}
++
++void CreateServiceWorkerUpdateUrlLoaderFactories(
++    content::BrowserContext* browser_context,
++    content::ContentBrowserClient::NonNetworkURLLoaderFactoryMap* factories) {
++  factories->emplace(
++      extensions::kExtensionScheme,
++      extensions::CreateExtensionServiceWorkerScriptURLLoaderFactory(
++          browser_context));
++}
++
++void RegisterAssociatedBinders(
++    content::RenderFrameHost& render_frame_host,
++    blink::AssociatedInterfaceRegistry& associated_registry) {
++  associated_registry.AddInterface<extensions::mojom::LocalFrameHost>(
++      base::BindRepeating(
++          [](content::RenderFrameHost* rfh,
++             mojo::PendingAssociatedReceiver<extensions::mojom::LocalFrameHost>
++                 receiver) {
++            extensions::ExtensionWebContentsObserver::BindLocalFrameHost(
++                std::move(receiver), rfh);
++          },
++          &render_frame_host));
++}
++
++void CreateWebContentsObserver(content::WebContents* web_contents) {
++  auto* browser_client = static_cast<extensions::ShellExtensionsBrowserClient*>(
++      extensions::ExtensionsBrowserClient::Get());
++  browser_client->CreateExtensionWebContentsObserver(web_contents);
++}
++
+ }  // namespace
+ 
+ struct ShellExtensionsRegistrar {
+@@ -56,5 +120,10 @@ struct ShellExtensionsRegistrar {
+     SetShellExtensionsInitFuncs(&InitExtensions, &InitBrowserContext,
+                                 &InitForRegularProfile);
+     SetShellExtensionsCreateThrottlesFunc(&CreateNavigationThrottles);
++    SetShellExtensionsCreateUrlLoaderFactoriesFunc(&CreateUrlLoaderFactories);
++    SetShellExtensionsCreateServiceWorkerUpdateUrlLoaderFactoriesFunc(
++        &CreateServiceWorkerUpdateUrlLoaderFactories);
++    SetShellExtensionsRegisterAssociatedBindersFunc(&RegisterAssociatedBinders);
++    SetShellExtensionsOnWebContentsCreatedFunc(&CreateWebContentsObserver);
+   }
+ } g_shell_extensions_registrar;
+diff --git a/content/shell/common/shell_content_client.cc b/content/shell/common/shell_content_client.cc
+index 03949b6c7044e..007cbe8eb86c2 100644
+--- a/content/shell/common/shell_content_client.cc
++++ b/content/shell/common/shell_content_client.cc
+@@ -15,6 +15,7 @@
+ #include "content/shell/common/shell_switches.h"
+ #include "content/public/common/webplugininfo.h"
+ #include "content/shell/grit/shell_resources.h"
++#include "extensions/buildflags/buildflags.h"
+ #include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/public/strings/grit/blink_strings.h"
+ #include "ui/base/l10n/l10n_util.h"
+@@ -78,6 +79,19 @@ blink::OriginTrialPolicy* ShellContentClient::GetOriginTrialPolicy() {
+ void ShellContentClient::AddAdditionalSchemes(Schemes* schemes) {
+ #if BUILDFLAG(IS_ANDROID)
+   schemes->local_schemes.push_back(url::kContentScheme);
++#endif
++#if BUILDFLAG(ENABLE_EXTENSIONS)
++  // Mirror of `extensions::kExtensionScheme` in extensions/common/constants.h,
++  // which can't be included here because content_shell_lib must not depend on
++  // //extensions/common (assert_no_deps in components_browsertests).
++  constexpr char kExtensionScheme[] = "chrome-extension";
++  schemes->standard_schemes.push_back(kExtensionScheme);
++  schemes->extension_schemes.push_back(kExtensionScheme);
++  schemes->secure_schemes.push_back(kExtensionScheme);
++  schemes->service_worker_schemes.push_back(kExtensionScheme);
++  schemes->savable_schemes.push_back(kExtensionScheme);
++  schemes->cors_enabled_schemes.push_back(kExtensionScheme);
++  schemes->csp_bypassing_schemes.push_back(kExtensionScheme);
+ #endif
+   base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
+   if (command_line->HasSwitch(switches::kTestRegisterStandardScheme)) {
+diff --git a/content/shell/common/shell_extensions.h b/content/shell/common/shell_extensions.h
+index dc2a22d037634..120e19cb206c3 100644
+--- a/content/shell/common/shell_extensions.h
++++ b/content/shell/common/shell_extensions.h
+@@ -1,9 +1,17 @@
+ #ifndef CONTENT_SHELL_COMMON_SHELL_EXTENSIONS_H_
+ #define CONTENT_SHELL_COMMON_SHELL_EXTENSIONS_H_
+ 
++#include <optional>
++
++#include "content/public/browser/content_browser_client.h"
++#include "third_party/blink/public/common/associated_interfaces/associated_interface_registry.h"
++#include "url/origin.h"
++
+ namespace content {
+ class BrowserContext;
+ class NavigationThrottleRegistry;
++class RenderFrameHost;
++class WebContents;
+ }  // namespace content
+ 
+ // Set by content_shell_extensions to provide extension init hooks.
+@@ -23,4 +31,50 @@ void SetShellExtensionsCreateThrottlesFunc(
+     void (*create_throttles)(content::NavigationThrottleRegistry&));
+ void CreateShellExtensionsThrottles(content::NavigationThrottleRegistry& registry);
+ 
++// Called by content_shell_lib to register per-scheme URLLoaderFactories for
++// schemes not handled by the network service (e.g. chrome-extension://).
++using ShellCreateUrlLoaderFactoriesFunc = void (*)(
++    int render_process_id,
++    int render_frame_id,
++    const std::optional<url::Origin>& request_initiator_origin,
++    content::ContentBrowserClient::NonNetworkURLLoaderFactoryMap* factories);
++void SetShellExtensionsCreateUrlLoaderFactoriesFunc(
++    ShellCreateUrlLoaderFactoriesFunc create_factories);
++void CreateShellExtensionsUrlLoaderFactories(
++    int render_process_id,
++    int render_frame_id,
++    const std::optional<url::Origin>& request_initiator_origin,
++    content::ContentBrowserClient::NonNetworkURLLoaderFactoryMap* factories);
++
++// Called by content_shell_lib to register per-scheme URLLoaderFactories for
++// service worker main/imported script requests initiated by the browser
++// process, when a BrowserContext is available (e.g. chrome-extension://).
++using ShellCreateServiceWorkerUpdateUrlLoaderFactoriesFunc = void (*)(
++    content::BrowserContext* browser_context,
++    content::ContentBrowserClient::NonNetworkURLLoaderFactoryMap* factories);
++void SetShellExtensionsCreateServiceWorkerUpdateUrlLoaderFactoriesFunc(
++    ShellCreateServiceWorkerUpdateUrlLoaderFactoriesFunc create_factories);
++void CreateShellExtensionsServiceWorkerUpdateUrlLoaderFactories(
++    content::BrowserContext* browser_context,
++    content::ContentBrowserClient::NonNetworkURLLoaderFactoryMap* factories);
++
++// Called by content_shell_lib to register channel-associated interfaces for a
++// render frame host (e.g. extensions::mojom::LocalFrameHost, which the renderer
++// needs for extension API requests such as storage.local).
++using ShellRegisterAssociatedBindersFunc = void (*)(
++    content::RenderFrameHost& render_frame_host,
++    blink::AssociatedInterfaceRegistry& associated_registry);
++void SetShellExtensionsRegisterAssociatedBindersFunc(
++    ShellRegisterAssociatedBindersFunc register_binders);
++void RegisterShellExtensionsAssociatedBinders(
++    content::RenderFrameHost& render_frame_host,
++    blink::AssociatedInterfaceRegistry& associated_registry);
++
++// Called by content_shell_lib when a WebContents is created, to attach the
++// extension WebContentsObserver (needed for LocalFrameHost IPC and extension
++// API dispatch).
++void SetShellExtensionsOnWebContentsCreatedFunc(
++    void (*on_created)(content::WebContents*));
++void CreateShellExtensionsWebContentsObserver(content::WebContents* web_contents);
++
+ #endif  // CONTENT_SHELL_COMMON_SHELL_EXTENSIONS_H_
+diff --git a/content/shell/common/shell_extensions_client.cc b/content/shell/common/shell_extensions_client.cc
+index d6aaa74c7d911..1052fd55cd97e 100644
+--- a/content/shell/common/shell_extensions_client.cc
++++ b/content/shell/common/shell_extensions_client.cc
+@@ -2,6 +2,7 @@
+ 
+ #include "base/command_line.h"
+ #include "base/notreached.h"
++#include "content/shell/common/shell_cookies_api_provider.h"
+ #include "extensions/common/core_extensions_api_provider.h"
+ #include "extensions/common/permissions/permission_message_provider.h"
+ #include "extensions/common/url_pattern_set.h"
+@@ -11,6 +12,7 @@ namespace extensions {
+ 
+ ShellExtensionsClient::ShellExtensionsClient() {
+   AddAPIProvider(std::make_unique<CoreExtensionsAPIProvider>());
++  AddAPIProvider(std::make_unique<ShellCookiesAPIProvider>());
+ }
+ 
+ ShellExtensionsClient::~ShellExtensionsClient() = default;
+diff --git a/content/shell/common/shell_extensions_stub.cc b/content/shell/common/shell_extensions_stub.cc
+index a3933857f9551..592602b1613ce 100644
+--- a/content/shell/common/shell_extensions_stub.cc
++++ b/content/shell/common/shell_extensions_stub.cc
+@@ -2,6 +2,7 @@
+ 
+ #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/navigation_throttle_registry.h"
++#include "content/public/browser/web_contents.h"
+ 
+ static void (*g_init_extensions)(void) = nullptr;
+ static void (*g_init_browser_context)(void) = nullptr;
+@@ -47,3 +48,68 @@ void CreateShellExtensionsThrottles(
+     g_create_throttles(registry);
+   }
+ }
++
++static ShellCreateUrlLoaderFactoriesFunc g_create_url_loader_factories = nullptr;
++
++void SetShellExtensionsCreateUrlLoaderFactoriesFunc(
++    ShellCreateUrlLoaderFactoriesFunc create_factories) {
++  g_create_url_loader_factories = create_factories;
++}
++
++void CreateShellExtensionsUrlLoaderFactories(
++    int render_process_id,
++    int render_frame_id,
++    const std::optional<url::Origin>& request_initiator_origin,
++    content::ContentBrowserClient::NonNetworkURLLoaderFactoryMap* factories) {
++  if (g_create_url_loader_factories) {
++    g_create_url_loader_factories(render_process_id, render_frame_id,
++                                  request_initiator_origin, factories);
++  }
++}
++
++static ShellCreateServiceWorkerUpdateUrlLoaderFactoriesFunc
++    g_create_service_worker_update_url_loader_factories = nullptr;
++
++void SetShellExtensionsCreateServiceWorkerUpdateUrlLoaderFactoriesFunc(
++    ShellCreateServiceWorkerUpdateUrlLoaderFactoriesFunc create_factories) {
++  g_create_service_worker_update_url_loader_factories = create_factories;
++}
++
++void CreateShellExtensionsServiceWorkerUpdateUrlLoaderFactories(
++    content::BrowserContext* browser_context,
++    content::ContentBrowserClient::NonNetworkURLLoaderFactoryMap* factories) {
++  if (g_create_service_worker_update_url_loader_factories) {
++    g_create_service_worker_update_url_loader_factories(browser_context,
++                                                        factories);
++  }
++}
++
++static ShellRegisterAssociatedBindersFunc g_register_associated_binders =
++    nullptr;
++
++void SetShellExtensionsRegisterAssociatedBindersFunc(
++    ShellRegisterAssociatedBindersFunc register_binders) {
++  g_register_associated_binders = register_binders;
++}
++
++void RegisterShellExtensionsAssociatedBinders(
++    content::RenderFrameHost& render_frame_host,
++    blink::AssociatedInterfaceRegistry& associated_registry) {
++  if (g_register_associated_binders) {
++    g_register_associated_binders(render_frame_host, associated_registry);
++  }
++}
++
++static void (*g_on_web_contents_created)(content::WebContents*) = nullptr;
++
++void SetShellExtensionsOnWebContentsCreatedFunc(
++    void (*on_created)(content::WebContents*)) {
++  g_on_web_contents_created = on_created;
++}
++
++void CreateShellExtensionsWebContentsObserver(
++    content::WebContents* web_contents) {
++  if (g_on_web_contents_created) {
++    g_on_web_contents_created(web_contents);
++  }
++}
+diff --git a/content/shell/renderer/shell_content_renderer_client.cc b/content/shell/renderer/shell_content_renderer_client.cc
+index 4d1b03d6f0bc5..6b6546af91fd0 100644
+--- a/content/shell/renderer/shell_content_renderer_client.cc
++++ b/content/shell/renderer/shell_content_renderer_client.cc
+@@ -38,6 +38,8 @@
+ #if BUILDFLAG(ENABLE_EXTENSIONS)
+ #include "content/shell/common/shell_extensions_client.h"  // nogncheck
+ #include "content/shell/renderer/shell_extensions_renderer_client.h"  // nogncheck
++#include "extensions/renderer/api/core_extensions_renderer_api_provider.h"  // nogncheck
++#include "extensions/renderer/dispatcher.h"  // nogncheck
+ #endif
+ #include "content/shell/renderer/shell_render_frame_observer.h"
+ #include "mojo/public/cpp/bindings/binder_map.h"
+@@ -50,6 +52,7 @@
+ #include "third_party/blink/public/platform/url_loader_throttle_provider.h"
+ #include "third_party/blink/public/platform/web_url_error.h"
+ #include "third_party/blink/public/web/modules/credentialmanagement/throttle_helper.h"
++#include "third_party/blink/public/web/modules/service_worker/web_service_worker_context_proxy.h"
+ #include "third_party/blink/public/web/web_local_frame.h"
+ #include "third_party/blink/public/web/web_testing_support.h"
+ #include "third_party/blink/public/web/web_view.h"
+@@ -327,6 +330,8 @@ void ShellContentRendererClient::RenderThreadStarted() {
+       std::make_unique<extensions::ShellExtensionsRendererClient>();
+   extensions::ExtensionsRendererClient::Set(
+       extensions_renderer_client_.get());
++  extensions_renderer_client_->AddAPIProvider(
++      std::make_unique<extensions::CoreExtensionsRendererAPIProvider>());
+   extensions_renderer_client_->RenderThreadStarted();
+ #endif
+ }
+@@ -454,6 +459,64 @@ void ShellContentRendererClient::DidInitializeWorkerContextOnWorkerThread(
+   }
+ }
+ 
++void ShellContentRendererClient::
++    DidInitializeServiceWorkerContextOnWorkerThread(
++        blink::WebServiceWorkerContextProxy* context_proxy,
++        const GURL& service_worker_scope,
++        const GURL& script_url) {
++#if BUILDFLAG(ENABLE_EXTENSIONS)
++  extensions::ExtensionsRendererClient::Get()
++      ->dispatcher()
++      ->DidInitializeServiceWorkerContextOnWorkerThread(
++          context_proxy, service_worker_scope, script_url);
++#endif
++}
++
++void ShellContentRendererClient::WillEvaluateServiceWorkerOnWorkerThread(
++    blink::WebServiceWorkerContextProxy* context_proxy,
++    v8::Local<v8::Context> v8_context,
++    int64_t service_worker_version_id,
++    const GURL& service_worker_scope,
++    const GURL& script_url,
++    const blink::ServiceWorkerToken& service_worker_token) {
++#if BUILDFLAG(ENABLE_EXTENSIONS)
++  extensions::ExtensionsRendererClient::Get()
++      ->dispatcher()
++      ->WillEvaluateServiceWorkerOnWorkerThread(
++          context_proxy, v8_context, service_worker_version_id,
++          service_worker_scope, script_url, service_worker_token);
++#endif
++}
++
++void ShellContentRendererClient::DidStartServiceWorkerContextOnWorkerThread(
++    int64_t service_worker_version_id,
++    const GURL& service_worker_scope,
++    const GURL& script_url,
++    const blink::ServiceWorkerToken& service_worker_token) {
++#if BUILDFLAG(ENABLE_EXTENSIONS)
++  extensions::ExtensionsRendererClient::Get()
++      ->dispatcher()
++      ->DidStartServiceWorkerContextOnWorkerThread(
++          service_worker_version_id, service_worker_scope, script_url,
++          service_worker_token);
++#endif
++}
++
++void ShellContentRendererClient::WillDestroyServiceWorkerContextOnWorkerThread(
++    v8::Local<v8::Context> context,
++    int64_t service_worker_version_id,
++    const GURL& service_worker_scope,
++    const GURL& script_url,
++    const blink::ServiceWorkerToken& service_worker_token) {
++#if BUILDFLAG(ENABLE_EXTENSIONS)
++  extensions::ExtensionsRendererClient::Get()
++      ->dispatcher()
++      ->WillDestroyServiceWorkerContextOnWorkerThread(
++          context, service_worker_version_id, service_worker_scope, script_url,
++          service_worker_token);
++#endif
++}
++
+ std::unique_ptr<blink::URLLoaderThrottleProvider>
+ ShellContentRendererClient::CreateURLLoaderThrottleProvider(
+     blink::URLLoaderThrottleProviderType provider_type) {
+diff --git a/content/shell/renderer/shell_content_renderer_client.h b/content/shell/renderer/shell_content_renderer_client.h
+index 42f0bc05ba05b..0c83fbbee0827 100644
+--- a/content/shell/renderer/shell_content_renderer_client.h
++++ b/content/shell/renderer/shell_content_renderer_client.h
+@@ -62,6 +62,32 @@ class ShellContentRendererClient : public ContentRendererClient {
+   void DidInitializeWorkerContextOnWorkerThread(
+       v8::Local<v8::Context> context) override;
+ 
++  void DidInitializeServiceWorkerContextOnWorkerThread(
++      blink::WebServiceWorkerContextProxy* context_proxy,
++      const GURL& service_worker_scope,
++      const GURL& script_url) override;
++
++  void WillEvaluateServiceWorkerOnWorkerThread(
++      blink::WebServiceWorkerContextProxy* context_proxy,
++      v8::Local<v8::Context> v8_context,
++      int64_t service_worker_version_id,
++      const GURL& service_worker_scope,
++      const GURL& script_url,
++      const blink::ServiceWorkerToken& service_worker_token) override;
++
++  void DidStartServiceWorkerContextOnWorkerThread(
++      int64_t service_worker_version_id,
++      const GURL& service_worker_scope,
++      const GURL& script_url,
++      const blink::ServiceWorkerToken& service_worker_token) override;
++
++  void WillDestroyServiceWorkerContextOnWorkerThread(
++      v8::Local<v8::Context> context,
++      int64_t service_worker_version_id,
++      const GURL& service_worker_scope,
++      const GURL& script_url,
++      const blink::ServiceWorkerToken& service_worker_token) override;
++
+   bool OverrideCreatePlugin(RenderFrame* render_frame,
+                             const blink::WebPluginParams& params,
+                             blink::WebPlugin** plugin) override;
+diff --git a/extensions/browser/extension_function_dispatcher.cc b/extensions/browser/extension_function_dispatcher.cc
+index 40f32158df61e..2f2029a6a8211 100644
+--- a/extensions/browser/extension_function_dispatcher.cc
++++ b/extensions/browser/extension_function_dispatcher.cc
+@@ -209,6 +209,7 @@ void ExtensionFunctionDispatcher::DispatchForServiceWorker(
+     mojom::RequestParamsPtr params,
+     int render_process_id,
+     mojom::ServiceWorkerHost::RequestWorkerCallback callback) {
++  LOG(ERROR) << "SHELL_DISPATCH_SW " << params->name;
+   ScopedRequestParamsCrashKeys request_params_crash_keys(*params);
+ 
+   // The IPC might race with RenderProcessHost destruction.  This may only
+diff --git a/extensions/renderer/native_extension_bindings_system.cc b/extensions/renderer/native_extension_bindings_system.cc
+index 4836c95940ecf..ee02ff702286a 100644
+--- a/extensions/renderer/native_extension_bindings_system.cc
++++ b/extensions/renderer/native_extension_bindings_system.cc
+@@ -13,6 +13,7 @@
+ #include "base/feature_list.h"
+ #include "base/functional/bind.h"
+ #include "base/functional/callback.h"
++#include "base/logging.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/stringprintf.h"
+ #include "base/trace_event/typed_macros.h"
+@@ -1048,6 +1049,8 @@ void NativeExtensionBindingsSystem::SendRequest(
+     std::unique_ptr<APIRequestHandler::Request> request,
+     v8::Local<v8::Context> context) {
+   ScriptContext* script_context = GetScriptContextFromV8ContextChecked(context);
++  LOG(ERROR) << "SHELL_SEND_REQUEST " << request->method_name
++             << " ctx=" << script_context->GetDebugString();
+   CHECK_NE(mojom::ContextType::kUnspecified, script_context->context_type())
+       << "Attempting to send a request from an unspecified context type. "
+       << "Request: " << request->method_name
